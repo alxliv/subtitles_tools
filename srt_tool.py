@@ -2,10 +2,11 @@
 """
 srt_tool.py
 
-Convert .srt subtitles between arbitrary frame rates OR shift all subtitles
-forward/backward by a floating-point number of seconds.
+Convert .srt subtitles between arbitrary frame rates, shift all subtitles
+forward/backward by a floating-point number of seconds, and optionally
+remove entries with empty text.
 
-Mutually exclusive modes:
+Primary timing modes (mutually exclusive):
   1) FPS conversion:
        python srt_tool.py input.srt output.srt --from-fps 24 --to-fps 25
 
@@ -13,9 +14,17 @@ Mutually exclusive modes:
        python srt_tool.py input.srt output.srt --shift-seconds 1.25
        python srt_tool.py input.srt output.srt --shift-seconds -2.4
 
+Optional cleanup mode:
+  3) Clean empty entries (can be used alone or together with one timing mode):
+      python srt_tool.py input.srt output.srt --clean
+      python srt_tool.py input.srt output.srt --shift-seconds 1.25 --clean
+
 Notes:
-- You may use either conversion OR shifting in one run, but not both.
+- You may use either FPS conversion OR shifting in one run, but not both.
+- --clean can be used alone or together with one timing mode.
 - Negative shifted timestamps are clamped to 00:00:00,000.
+- Cleaning removes entries whose text is empty or contains only spaces/tabs,
+  and then renumbers remaining entries.
 - Formatting and subtitle text are preserved as much as possible.
 """
 
@@ -86,6 +95,67 @@ def transform_timestamp_line(
     )
 
 
+def split_srt_blocks(lines: list[str]) -> list[list[str]]:
+    """Split raw SRT lines into blocks separated by blank lines."""
+    blocks: list[list[str]] = []
+    current: list[str] = []
+
+    for line in lines:
+        if line.strip() == "":
+            if current:
+                blocks.append(current)
+                current = []
+        else:
+            current.append(line)
+
+    if current:
+        blocks.append(current)
+
+    return blocks
+
+
+def is_effectively_empty_text(text_lines: list[str]) -> bool:
+    """Return True when subtitle text is empty or only spaces/tabs."""
+    return not text_lines or all(re.fullmatch(r"[ \t]*", line) for line in text_lines)
+
+
+def clean_and_renumber_entries(lines: list[str]) -> list[str]:
+    """Remove empty subtitle entries and renumber remaining ones."""
+    blocks = split_srt_blocks(lines)
+    cleaned_blocks: list[list[str]] = []
+    next_index = 1
+
+    for block in blocks:
+        timestamp_idx = next((i for i, line in enumerate(block) if TIME_RE.match(line)), None)
+
+        if timestamp_idx is None:
+            cleaned_blocks.append(block)
+            continue
+
+        text_lines = block[timestamp_idx + 1 :]
+        if is_effectively_empty_text(text_lines):
+            continue
+
+        renumbered = block[:]
+        if timestamp_idx > 0 and renumbered[timestamp_idx - 1].strip().isdigit():
+            renumbered[timestamp_idx - 1] = str(next_index)
+        elif timestamp_idx == 0:
+            renumbered.insert(0, str(next_index))
+        else:
+            renumbered.insert(timestamp_idx, str(next_index))
+
+        cleaned_blocks.append(renumbered)
+        next_index += 1
+
+    out_lines: list[str] = []
+    for i, block in enumerate(cleaned_blocks):
+        out_lines.extend(block)
+        if i != len(cleaned_blocks) - 1:
+            out_lines.append("")
+
+    return out_lines
+
+
 def process_srt(
     input_path: Path,
     output_path: Path,
@@ -93,6 +163,7 @@ def process_srt(
     from_fps: float | None,
     to_fps: float | None,
     shift_seconds: float | None,
+    clean: bool,
 ) -> None:
     fps_mode = from_fps is not None or to_fps is not None
     shift_mode = shift_seconds is not None
@@ -100,8 +171,10 @@ def process_srt(
     if fps_mode and shift_mode:
         raise ValueError("Use either FPS conversion or time shifting, not both.")
 
-    if not fps_mode and not shift_mode:
-        raise ValueError("You must specify either --from-fps/--to-fps or --shift-seconds.")
+    if not fps_mode and not shift_mode and not clean:
+        raise ValueError(
+            "You must specify --clean or one timing mode: --from-fps/--to-fps or --shift-seconds."
+        )
 
     if fps_mode:
         if from_fps is None or to_fps is None:
@@ -110,24 +183,33 @@ def process_srt(
             raise ValueError("FPS values must be positive.")
         scale = from_fps / to_fps
         shift_ms = None
-    else:
+    elif shift_mode:
         scale = None
         shift_ms = round(shift_seconds * 1000)
+    else:
+        scale = None
+        shift_ms = None
 
     text = input_path.read_text(encoding="utf-8-sig", errors="replace")
     lines = text.splitlines()
 
-    out_lines = [
-        transform_timestamp_line(line, scale=scale, shift_ms=shift_ms)
-        for line in lines
-    ]
+    if scale is not None or shift_ms is not None:
+        out_lines = [
+            transform_timestamp_line(line, scale=scale, shift_ms=shift_ms)
+            for line in lines
+        ]
+    else:
+        out_lines = lines
+
+    if clean:
+        out_lines = clean_and_renumber_entries(out_lines)
 
     output_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8-sig")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Convert .srt subtitle timing between frame rates OR shift by seconds."
+        description="Convert .srt timing, shift by seconds, and/or clean empty subtitle entries."
     )
     parser.add_argument("input_srt", type=Path, help="Input .srt file")
     parser.add_argument("output_srt", type=Path, help="Output .srt file")
@@ -138,6 +220,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--shift-seconds",
         type=float,
         help="Shift all subtitle timestamps by this many seconds (can be negative)",
+    )
+    parser.add_argument(
+        "--clean",
+        action="store_true",
+        help="Remove entries with empty text (or only spaces/tabs) and renumber remaining entries",
     )
 
     return parser
@@ -154,6 +241,7 @@ def main() -> int:
             from_fps=args.from_fps,
             to_fps=args.to_fps,
             shift_seconds=args.shift_seconds,
+            clean=args.clean,
         )
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
