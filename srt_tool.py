@@ -19,13 +19,22 @@ Optional cleanup mode:
       python srt_tool.py input.srt output.srt --clean
       python srt_tool.py input.srt output.srt --shift-seconds 1.25 --clean
 
+Optional text case mode:
+    4) Normalize ALL-CAPS subtitle text to sentence case:
+            python srt_tool.py input.srt output.srt --normalize-case
+            python srt_tool.py input.srt output.srt --normalize-case --proper-word "John"
+        python srt_tool.py input.srt output.srt --normalize-case --proper-words John Sarah "New York"
+
+    You can pass names either by repeating --proper-word or as a list with --proper-words.
+
 Notes:
 - You may use either FPS conversion OR shifting in one run, but not both.
-- --clean can be used alone or together with one timing mode.
+- --clean and --normalize-case can be used alone or together with one timing mode.
 - Negative shifted timestamps are clamped to 00:00:00,000.
 - Cleaning removes entries whose text is empty or contains only spaces/tabs,
   and then renumbers remaining entries.
-- Formatting and subtitle text are preserved as much as possible.
+- Case normalization edits subtitle text lines only (indexes/timestamps are untouched).
+- Formatting and subtitle text structure are preserved as much as possible.
 """
 
 from __future__ import annotations
@@ -38,6 +47,43 @@ from pathlib import Path
 
 TIME_RE = re.compile(
     r"^(?P<start>\d{2}:\d{2}:\d{2},\d{3}) --> (?P<end>\d{2}:\d{2}:\d{2},\d{3})(?P<tail>.*)$"
+)
+
+NAME_TITLES = {
+    "mr",
+    "mrs",
+    "ms",
+    "miss",
+    "dr",
+    "prof",
+    "sir",
+    "lady",
+    "lord",
+    "capt",
+    "captain",
+    "lt",
+    "gen",
+    "sgt",
+    "st",
+    "saint",
+    "мистер",
+    "миссис",
+    "мисс",
+    "доктор",
+    "профессор",
+    "сэр",
+    "леди",
+    "лорд",
+    "господин",
+    "госпожа",
+    "товарищ",
+    "г-н",
+    "г-жа",
+}
+NAME_TITLE_RE = re.compile(
+    rf"(?<!\w)(?P<title>{'|'.join(re.escape(t) for t in sorted(NAME_TITLES, key=len, reverse=True))})"
+    r"(?P<dot>\.)?(?P<ws>\s+)(?P<name>[^\W\d_][\w'’-]*)",
+    flags=re.IGNORECASE,
 )
 
 
@@ -119,6 +165,115 @@ def is_effectively_empty_text(text_lines: list[str]) -> bool:
     return not text_lines or all(re.fullmatch(r"[ \t]*", line) for line in text_lines)
 
 
+def uppercase_first_alpha(text: str) -> str:
+    """Uppercase the first alphabetic character in a string."""
+    for idx, ch in enumerate(text):
+        if ch.isalpha():
+            return text[:idx] + ch.upper() + text[idx + 1 :]
+    return text
+
+
+def sentence_case_text(text: str) -> str:
+    """
+    Lowercase text, then capitalize the first letter of each sentence.
+    HTML-like tags are preserved and not used as sentence anchors.
+    """
+    lowered = text.lower()
+    out_chars: list[str] = []
+    capitalize_next = True
+    in_tag = False
+
+    for ch in lowered:
+        if ch == "<":
+            in_tag = True
+            out_chars.append(ch)
+            continue
+        if ch == ">":
+            in_tag = False
+            out_chars.append(ch)
+            continue
+
+        if in_tag:
+            out_chars.append(ch)
+            continue
+
+        if capitalize_next and ch.isalpha():
+            out_chars.append(ch.upper())
+            capitalize_next = False
+            continue
+
+        out_chars.append(ch)
+
+        if ch in ".?!…":
+            capitalize_next = True
+
+    return "".join(out_chars)
+
+
+def apply_name_title_casing(text: str) -> str:
+    """Capitalize names that follow common title words (Mr, Dr, etc.)."""
+
+    def repl(match: re.Match[str]) -> str:
+        title = uppercase_first_alpha(match.group("title").lower())
+        dot = match.group("dot") or ""
+        ws = match.group("ws")
+        name = uppercase_first_alpha(match.group("name").lower())
+        return f"{title}{dot}{ws}{name}"
+
+    return NAME_TITLE_RE.sub(repl, text)
+
+
+def apply_proper_word_overrides(text: str, proper_words: list[str]) -> str:
+    """Force configured words/names to appear in the requested capitalization."""
+    unique: dict[str, str] = {}
+    for word in proper_words:
+        normalized = word.strip()
+        if not normalized:
+            continue
+        unique.setdefault(normalized.casefold(), normalized)
+
+    for folded_word, preferred in sorted(unique.items(), key=lambda item: len(item[0]), reverse=True):
+        pattern = re.compile(rf"(?<!\w){re.escape(folded_word)}(?!\w)", flags=re.IGNORECASE)
+        text = pattern.sub(preferred, text)
+
+    return text
+
+
+def normalize_subtitle_text_case(lines: list[str], proper_words: list[str]) -> list[str]:
+    """Normalize subtitle cue text to sentence case while preserving SRT structure."""
+    out_lines: list[str] = []
+    i = 0
+
+    while i < len(lines):
+        line = lines[i]
+
+        if not TIME_RE.match(line):
+            out_lines.append(line)
+            i += 1
+            continue
+
+        out_lines.append(line)
+        i += 1
+
+        cue_text_lines: list[str] = []
+        while i < len(lines) and lines[i].strip() != "":
+            cue_text_lines.append(lines[i])
+            i += 1
+
+        if cue_text_lines:
+            cue_text = "\n".join(cue_text_lines)
+            cue_text = sentence_case_text(cue_text)
+            cue_text = apply_name_title_casing(cue_text)
+            cue_text = apply_proper_word_overrides(cue_text, proper_words)
+            out_lines.extend(cue_text.split("\n"))
+
+        while i < len(lines) and lines[i].strip() == "":
+            out_lines.append(lines[i])
+            i += 1
+
+    return out_lines
+
+
 def clean_and_renumber_entries(lines: list[str]) -> list[str]:
     """Remove empty subtitle entries and renumber remaining ones."""
     blocks = split_srt_blocks(lines)
@@ -164,6 +319,8 @@ def process_srt(
     to_fps: float | None,
     shift_seconds: float | None,
     clean: bool,
+    normalize_case: bool,
+    proper_words: list[str],
 ) -> None:
     fps_mode = from_fps is not None or to_fps is not None
     shift_mode = shift_seconds is not None
@@ -171,9 +328,10 @@ def process_srt(
     if fps_mode and shift_mode:
         raise ValueError("Use either FPS conversion or time shifting, not both.")
 
-    if not fps_mode and not shift_mode and not clean:
+    if not fps_mode and not shift_mode and not clean and not normalize_case:
         raise ValueError(
-            "You must specify --clean or one timing mode: --from-fps/--to-fps or --shift-seconds."
+            "You must specify at least one operation: --clean, --normalize-case, "
+            "--from-fps/--to-fps, or --shift-seconds."
         )
 
     if fps_mode:
@@ -201,6 +359,9 @@ def process_srt(
     else:
         out_lines = lines
 
+    if normalize_case:
+        out_lines = normalize_subtitle_text_case(out_lines, proper_words)
+
     if clean:
         out_lines = clean_and_renumber_entries(out_lines)
 
@@ -209,7 +370,10 @@ def process_srt(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Convert .srt timing, shift by seconds, and/or clean empty subtitle entries."
+        description=(
+            "Convert .srt timing, normalize text case, shift by seconds, "
+            "and/or clean empty subtitle entries."
+        )
     )
     parser.add_argument("input_srt", type=Path, help="Input .srt file")
     parser.add_argument("output_srt", type=Path, help="Output .srt file")
@@ -225,6 +389,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--clean",
         action="store_true",
         help="Remove entries with empty text (or only spaces/tabs) and renumber remaining entries",
+    )
+    parser.add_argument(
+        "--normalize-case",
+        action="store_true",
+        help=(
+            "Normalize subtitle cue text to sentence case "
+            "(intended for ALL-CAPS subtitles)"
+        ),
+    )
+    parser.add_argument(
+        "--proper-word",
+        "--proper-words",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="WORD",
+        help=(
+            "Word/name(s) to keep in preferred capitalization during --normalize-case. "
+            "Examples: --proper-word John --proper-word Sarah OR --proper-words John Sarah"
+        ),
     )
 
     return parser
@@ -242,6 +426,8 @@ def main() -> int:
             to_fps=args.to_fps,
             shift_seconds=args.shift_seconds,
             clean=args.clean,
+            normalize_case=args.normalize_case,
+            proper_words=args.proper_word,
         )
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)

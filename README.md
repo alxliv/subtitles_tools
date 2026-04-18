@@ -34,11 +34,12 @@ Supported operations:
 1. FPS conversion (example: 24 -> 25)
 2. Global time shift in seconds (positive or negative)
 3. Optional cleaning: remove empty subtitle entries and renumber
+4. Optional case normalization: convert ALL-CAPS text to sentence case
 
 Timing modes are mutually exclusive:
 
 - Use FPS conversion OR time shift in one run
-- `--clean` can be combined with one timing mode or used alone
+- `--clean` and `--normalize-case` can be combined with one timing mode or used alone
 
 ### `translate_srt_to_russian.py`
 
@@ -131,14 +132,21 @@ python srt_tool.py <input.srt> <output.srt> [options]
 - `--to-fps <float>` target frame rate
 - `--shift-seconds <float>` shift all timestamps by seconds (negative allowed)
 - `--clean` remove entries with empty/whitespace-only text and renumber remaining cues
+- `--normalize-case` normalize cue text to sentence case (useful for ALL-CAPS subtitles)
+- `--proper-word <WORD> [WORD ...]` or `--proper-words <WORD> [WORD ...]` force preferred capitalization for specific names/words during `--normalize-case`
 
 ### Valid mode combinations
 
 - FPS conversion only
 - Time shift only
 - Clean only
+- Normalize case only
 - FPS conversion + clean
 - Time shift + clean
+- Normalize case + clean
+- FPS conversion + normalize case
+- Time shift + normalize case
+- FPS conversion/time shift + normalize case + clean
 
 Invalid combination:
 
@@ -176,12 +184,33 @@ Shift and clean in one pass:
 python srt_tool.py input.srt output.srt --shift-seconds 0.9 --clean
 ```
 
+Normalize ALL-CAPS subtitle text to sentence case:
+
+```bash
+python srt_tool.py input.srt output.srt --normalize-case
+```
+
+Normalize case and force names to keep preferred capitalization:
+
+```bash
+python srt_tool.py input.srt output.srt --normalize-case --proper-word "John" --proper-word "Sarah"
+```
+
+Normalize case and pass a list of words in one option:
+
+```bash
+python srt_tool.py input.srt output.srt --normalize-case --proper-words John Sarah "New York"
+```
+
 ### Behavior details
 
 - Negative shifted timestamps are clamped to `00:00:00,000`.
 - Non-timing lines are preserved.
 - Empty subtitle entries are dropped only when `--clean` is used.
 - Remaining entries are renumbered sequentially after cleaning.
+- `--normalize-case` changes subtitle text lines only (indexes/timestamps are untouched).
+- Sentence starts are capitalized automatically; title forms like `Mr`/`Dr` and common Russian honorifics are handled.
+- For proper names, use either repeated flags (`--proper-word John --proper-word Sarah`) or list form (`--proper-words John Sarah`).
 - Input is read as `utf-8-sig`; output is written as `utf-8-sig`.
 
 ## Script 2: `translate_srt_to_russian.py`
